@@ -1054,11 +1054,19 @@ fn render_map_idle_fade_due_in(map: &RenderMap) -> Option<Duration> {
 
 /// Static pinned panels still need an occasional target-relative order pass.
 /// AppKit can reshuffle another application's normal-level windows after the
-/// last cursor frame (activation, Space changes, sheets, or tab/window churn).
-/// Wake once per second while a visible cursor is pinned: this keeps the panel
-/// at target z+1 without burning a display-rate render loop while pixels are
-/// unchanged.
-const IDLE_PIN_REASSERT_INTERVAL: Duration = Duration::from_secs(1);
+/// last cursor frame (activation, Space changes, sheets, or tab/window churn),
+/// and the target itself can leave the screen (hidden app, minimized window,
+/// another Space, closed window). Wake four times per second while a visible
+/// cursor is pinned: this keeps the panel at target z+1 and hides it with its
+/// target within a quarter second, without a display-rate render loop while
+/// pixels are unchanged.
+const IDLE_PIN_REASSERT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often the render loop re-reads WindowServer's window list to learn the
+/// pinned target's bounds and whether it is on screen. Matches the idle pin
+/// cadence so a moving cursor and a static one notice a hidden target equally
+/// fast.
+const TARGET_WINDOW_REFRESH_INTERVAL: Duration = IDLE_PIN_REASSERT_INTERVAL;
 
 fn render_map_idle_maintenance_due_in(map: &RenderMap) -> Option<Duration> {
     let fade_due = render_map_idle_fade_due_in(map);
@@ -1447,21 +1455,74 @@ pub async fn present_cursor_for_snapshot_target(
     entry_point
 }
 
-fn window_bounds_snapshot() -> HashMap<u64, LogicalRect> {
-    crate::windows::all_windows()
-        .into_iter()
-        .filter_map(|window| {
-            let bounds = LogicalRect {
-                left: window.bounds.x,
-                top: window.bounds.y,
-                width: window.bounds.width,
-                height: window.bounds.height,
-            };
-            bounds
-                .is_valid()
-                .then_some((window.window_id as u64, bounds))
-        })
-        .collect()
+/// WindowServer's view of every window the cursor may be pinned above.
+#[derive(Debug, Default)]
+struct TargetWindowSnapshot {
+    /// Valid bounds by window id, on or off screen.
+    bounds: HashMap<u64, LogicalRect>,
+    /// Ids of windows WindowServer currently composites on the active Space.
+    on_screen: std::collections::HashSet<u64>,
+    /// `false` when the window list could not be read at all (no
+    /// WindowServer access, transient failure). Visibility is then unknown and
+    /// must not hide a cursor that may be pointing at a real window.
+    listed: bool,
+}
+
+/// Whether the window a cursor is pinned above is currently visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinnedTargetPresence {
+    /// The cursor has no target window (free-floating move).
+    Unpinned,
+    /// The target is on screen; the cursor sits at target z+1 and shares its
+    /// occlusion.
+    OnScreen,
+    /// The target is hidden, minimized, on another Space, or gone. The cursor
+    /// must disappear with it: drawing it would show a cursor clicking on
+    /// whatever happens to be in front of the hidden app.
+    OffScreen,
+    /// The window list could not be read; keep the previous behaviour.
+    Unknown,
+}
+
+fn pinned_target_presence(
+    pinned_wid: Option<u64>,
+    snapshot: &TargetWindowSnapshot,
+) -> PinnedTargetPresence {
+    let Some(window_id) = pinned_wid else {
+        return PinnedTargetPresence::Unpinned;
+    };
+    if !snapshot.listed {
+        return PinnedTargetPresence::Unknown;
+    }
+    if snapshot.on_screen.contains(&window_id) {
+        PinnedTargetPresence::OnScreen
+    } else {
+        PinnedTargetPresence::OffScreen
+    }
+}
+
+fn target_window_snapshot() -> TargetWindowSnapshot {
+    let windows = crate::windows::all_windows();
+    let mut snapshot = TargetWindowSnapshot {
+        listed: !windows.is_empty(),
+        ..TargetWindowSnapshot::default()
+    };
+    for window in windows {
+        let window_id = window.window_id as u64;
+        if window.is_on_screen {
+            snapshot.on_screen.insert(window_id);
+        }
+        let bounds = LogicalRect {
+            left: window.bounds.x,
+            top: window.bounds.y,
+            width: window.bounds.width,
+            height: window.bounds.height,
+        };
+        if bounds.is_valid() {
+            snapshot.bounds.insert(window_id, bounds);
+        }
+    }
+    snapshot
 }
 
 fn display_for_cursor<'a>(
@@ -1775,8 +1836,9 @@ fn render_loop(
     let mut frame_tick_needed = false;
     let mut idle_maintenance_due_in: Option<Duration> = None;
     let mut handles: HashMap<CursorKey, CursorWindowHandle> = HashMap::new();
-    let mut pinned_bounds = HashMap::new();
+    let mut target_windows = TargetWindowSnapshot::default();
     let mut last_geometry_refresh: Option<Instant> = None;
+    let mut last_target_window_refresh: Option<Instant> = None;
     let repin_interval_frames = repin_frame_interval(target_frame_ms);
 
     loop {
@@ -1822,8 +1884,15 @@ fn render_loop(
                     map.win_h = screen.height;
                 }
             }
-            pinned_bounds = window_bounds_snapshot();
             last_geometry_refresh = Some(now);
+        }
+        if woke_from_idle
+            || woke_for_idle_maintenance
+            || last_target_window_refresh
+                .is_none_or(|last| now.duration_since(last) >= TARGET_WINDOW_REFRESH_INTERVAL)
+        {
+            target_windows = target_window_snapshot();
+            last_target_window_refresh = Some(now);
         }
         let dt = if woke_from_idle {
             // The blocking recv() above can span an arbitrarily long idle period.
@@ -1899,14 +1968,28 @@ fn render_loop(
                             let pinned_target = rs
                                 .core
                                 .pinned_wid
-                                .and_then(|window_id| pinned_bounds.get(&window_id).copied());
+                                .and_then(|window_id| {
+                                    target_windows.bounds.get(&window_id).copied()
+                                });
                             let backing_scale = backing_scale_for_cursor(
                                 &displays,
                                 screen.fallback_backing_scale,
                                 rs.core.pos,
                                 pinned_target,
                             );
-                            let rect = cursor_window_rect(rs);
+                            // A pinned cursor lives on its target's layer: when
+                            // the target leaves the screen the panel is ordered
+                            // out with it (the `None` path below), and the
+                            // return path re-orders it at target z+1.
+                            let rect = match pinned_target_presence(
+                                rs.core.pinned_wid,
+                                &target_windows,
+                            ) {
+                                PinnedTargetPresence::OffScreen => None,
+                                PinnedTargetPresence::Unpinned
+                                | PinnedTargetPresence::OnScreen
+                                | PinnedTargetPresence::Unknown => cursor_window_rect(rs),
+                            };
                             let (appearance, pixel_size, pixmap) = if let Some(rect) = rect {
                                 let appearance = appearance_signature(rs);
                                 let pixel_size = rect.pixel_size(backing_scale);
@@ -2234,21 +2317,11 @@ fn dispatch_update_cursor_window(
             CGImageRelease(payload.cg_image_ptr as *mut c_void);
         }
         if payload.should_order {
-            // A window created with `orderOut` can retain a valid frame and
-            // layer contents while WindowServer still reports it as
-            // off-screen after a Space/focus transition. Bring it back into
-            // the active collection only in that recovery/order path, then
-            // immediately restore target-relative ordering so unrelated
-            // foreground windows still occlude it naturally.
-            let visible: bool = objc2::msg_send![win, isVisible];
-            let on_active_space: bool = objc2::msg_send![win, isOnActiveSpace];
-            if !visible || !on_active_space {
-                let _: () = objc2::msg_send![win, orderFrontRegardless];
-            }
-            if let Some(target) = payload.order_target {
-                let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target as i64];
-            } else {
-                let _: () = objc2::msg_send![win, orderFrontRegardless];
+            match payload.order_target {
+                Some(target) => order_panel_above_target(win, target),
+                None => {
+                    let _: () = objc2::msg_send![win, orderFrontRegardless];
+                }
             }
         }
     }
@@ -2317,6 +2390,26 @@ fn dispatch_window_lifecycle(win_ptr: usize, close: bool) {
     }
 }
 
+/// Order the cursor panel directly above `target` (main thread only).
+///
+/// The panel must share its target's layer: windows in front of the target
+/// cover the cursor too. Order relative to the target first; that also orders
+/// in a panel hidden with its target. Only if AppKit still leaves the panel
+/// off the active Space (it can after a Space/focus transition) bring it into
+/// the active collection with `orderFrontRegardless`, and then immediately
+/// restore the target-relative position, so the panel is never left above
+/// windows that cover its target.
+unsafe fn order_panel_above_target(win: *mut objc2::runtime::AnyObject, target: u64) {
+    // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit).
+    let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target as i64];
+    let visible: bool = objc2::msg_send![win, isVisible];
+    let on_active_space: bool = objc2::msg_send![win, isOnActiveSpace];
+    if !visible || !on_active_space {
+        let _: () = objc2::msg_send![win, orderFrontRegardless];
+        let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target as i64];
+    }
+}
+
 /// Order the overlay NSWindow just above `target_wid` in the global window
 /// server list.  Called from the render thread; dispatches to the main queue
 /// (AppKit must be used on the main thread).
@@ -2343,13 +2436,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64) {
         // a panel that was moved behind the active Space without changing its
         // normal-level, target-relative occlusion contract.
         let _: () = objc2::msg_send![win, setCollectionBehavior: cursor_window_collection_behavior()];
-        let visible: bool = objc2::msg_send![win, isVisible];
-        let on_active_space: bool = objc2::msg_send![win, isOnActiveSpace];
-        if !visible || !on_active_space {
-            let _: () = objc2::msg_send![win, orderFrontRegardless];
-        }
-        // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit).
-        let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+        order_panel_above_target(win, target_wid);
     }
 
     let payload = Box::new((win_ptr, target_wid));
@@ -3468,6 +3555,52 @@ mod tests {
         assert_eq!(repin_frame_interval(frame_budget_for_max_fps(120)), 120);
     }
 
+    fn target_snapshot(on_screen: &[u64], off_screen: &[u64]) -> TargetWindowSnapshot {
+        TargetWindowSnapshot {
+            bounds: HashMap::new(),
+            on_screen: on_screen.iter().copied().collect(),
+            listed: !(on_screen.is_empty() && off_screen.is_empty()),
+        }
+    }
+
+    #[test]
+    fn pinned_cursor_is_hidden_exactly_when_its_target_is_off_screen() {
+        let snapshot = target_snapshot(&[42], &[7]);
+        assert_eq!(
+            pinned_target_presence(Some(42), &snapshot),
+            PinnedTargetPresence::OnScreen
+        );
+        // Hidden app, minimized window, or a window on another Space.
+        assert_eq!(
+            pinned_target_presence(Some(7), &snapshot),
+            PinnedTargetPresence::OffScreen
+        );
+        // A closed window no longer appears in the list at all.
+        assert_eq!(
+            pinned_target_presence(Some(99), &snapshot),
+            PinnedTargetPresence::OffScreen
+        );
+        assert_eq!(
+            pinned_target_presence(None, &snapshot),
+            PinnedTargetPresence::Unpinned
+        );
+    }
+
+    #[test]
+    fn unreadable_window_list_never_hides_a_pinned_cursor() {
+        let snapshot = TargetWindowSnapshot::default();
+        assert_eq!(
+            pinned_target_presence(Some(42), &snapshot),
+            PinnedTargetPresence::Unknown
+        );
+    }
+
+    #[test]
+    fn target_window_refresh_keeps_pace_with_idle_repin() {
+        assert!(TARGET_WINDOW_REFRESH_INTERVAL <= IDLE_PIN_REASSERT_INTERVAL);
+        assert!(IDLE_PIN_REASSERT_INTERVAL <= Duration::from_millis(250));
+    }
+
     #[test]
     fn visible_pinned_cursor_arms_low_frequency_idle_repin() {
         let mut map = empty_map();
@@ -3480,7 +3613,7 @@ mod tests {
         assert!(!render_map_needs_frame_tick(&map));
         assert_eq!(
             render_map_idle_maintenance_due_in(&map),
-            Some(Duration::from_secs(1)),
+            Some(IDLE_PIN_REASSERT_INTERVAL),
             "a static cursor must periodically reassert z+1 without a 60fps render loop"
         );
 
